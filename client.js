@@ -53,13 +53,15 @@ window.__ModuleLoader__.load({
 
       return h(React.Fragment, null,
         h('style', null, `
-          .dsh-session-handoff { display:flex; align-items:center; gap:8px; padding:6px 8px; }
+          .dsh-session-handoff { display:flex; align-items:center; gap:8px; }
+          .dsh-session-handoff--dock { padding:6px 8px; }
+          .dsh-session-handoff--header .dsh-session-handoff__button { padding:4px 9px; font-size:12px; white-space:nowrap; }
           .dsh-session-handoff__button { border:1px solid var(--dsw-alias-border, currentColor); color:var(--dsw-alias-text-primary, inherit); background:var(--dsw-alias-surface-raised, transparent); border-radius:8px; padding:6px 10px; font:inherit; cursor:pointer; opacity:.88; }
           .dsh-session-handoff__button:hover:not(:disabled) { opacity:1; background:var(--dsw-alias-surface-hover, rgba(127,127,127,.12)); }
           .dsh-session-handoff__button:disabled { opacity:.45; cursor:not-allowed; }
           .dsh-session-handoff__error { max-width:420px; color:var(--dsw-alias-text-danger, #d34); font-size:12px; }
         `),
-        h('div', { className: 'dsh-session-handoff' },
+        h('div', { className: `dsh-session-handoff dsh-session-handoff--${props.placement ?? 'dock'}` },
           h('button', {
             type: 'button',
             className: 'dsh-session-handoff__button',
@@ -77,15 +79,25 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'locale', 'remote', 'remote.commands', 'sessions', 'uiWorkspace'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, dictionaries), 'session-handoff locale')
+        const injected = placement => ({
+          remote: ctx.remote,
+          uiWorkspace: ctx.uiWorkspace,
+          placement,
+        })
+        ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
+          name: 'conversation.session.header.actions',
+          id: 'session-handoff',
+          order: 90,
+          locale: NS,
+          label: () => ctx.locale.bind(NS)('action'),
+          inject: () => injected('header'),
+        }, HandoffButton))
         ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
           name: 'conversation.composer.dock',
           id: 'session-handoff',
           order: 90,
           locale: NS,
-          inject: sessionId => ({
-            remote: ctx.remote,
-            uiWorkspace: ctx.uiWorkspace,
-          }),
+          inject: () => injected('dock'),
         }, HandoffButton))
       },
     }
