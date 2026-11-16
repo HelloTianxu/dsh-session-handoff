@@ -84,8 +84,8 @@ window.__ModuleLoader__.load({
           uiWorkspace: ctx.uiWorkspace,
           placement,
         })
-        ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
-          name: 'conversation.session.header.actions',
+        ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+          name: 'conversation.session.header.utilities',
           id: 'session-handoff',
           order: 90,
           locale: NS,
