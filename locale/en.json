@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Session handoff",
+    "description": "Compresses a long conversation and continues it in a clean Session with a checkpoint, recent work, and a read-only source reference.",
+    "detail": "docs/DETAIL.md"
+  }
+}

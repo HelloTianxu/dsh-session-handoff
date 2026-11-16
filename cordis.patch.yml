@@ -1,0 +1,7 @@
+- id: compaction
+  insert:
+    - id: session-handoff
+      name: '@local/dsh-session-handoff'
+      config:
+        maxRecentTurnChars: 60000
+        suggestAfterAutoCompaction: true
