@@ -20,5 +20,5 @@
         - id: session-handoff
           name: '@local/dsh-session-handoff'
           config:
-            maxRecentTurnChars: 60000
+            maxRecentTurnChars: 200000
             suggestAfterAutoCompaction: true

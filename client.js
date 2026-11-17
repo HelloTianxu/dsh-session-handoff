@@ -79,25 +79,17 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'locale', 'remote', 'remote.commands', 'sessions', 'uiWorkspace'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, dictionaries), 'session-handoff locale')
-        const injected = placement => ({
+        const injected = () => ({
           remote: ctx.remote,
           uiWorkspace: ctx.uiWorkspace,
-          placement,
+          placement: 'dock',
         })
-        ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
-          name: 'conversation.session.header.utilities',
-          id: 'session-handoff',
-          order: 90,
-          locale: NS,
-          label: () => ctx.locale.bind(NS)('action'),
-          inject: () => injected('header'),
-        }, HandoffButton))
         ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
           name: 'conversation.composer.dock',
           id: 'session-handoff',
           order: 90,
           locale: NS,
-          inject: () => injected('dock'),
+          inject: injected,
         }, HandoffButton))
       },
     }

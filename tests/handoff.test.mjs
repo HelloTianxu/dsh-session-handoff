@@ -1,6 +1,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { latestSuccessfulCompaction } from '../index.js'
 import { buildHandoffText, renderRecentTurn } from '../lib/handoff.js'
+
+test('latest successful compaction ignores failed and incomplete attempts', () => {
+  const events = [
+    { seq: 1, type: 'compaction/summary', data: { compactionId: 'old', summary: [{ type: 'text', text: 'old' }] } },
+    { seq: 2, type: 'compaction/end', data: { compactionId: 'old', turn: 1 } },
+    { seq: 3, type: 'compaction/summary', data: { compactionId: 'failed', summary: [{ type: 'text', text: 'failed' }] } },
+    { seq: 4, type: 'compaction/end', data: { compactionId: 'failed', turn: 2, error: 'boom' } },
+    { seq: 5, type: 'compaction/summary', data: { compactionId: 'open', summary: [{ type: 'text', text: 'open' }] } },
+  ]
+  const found = latestSuccessfulCompaction({ snapshotEvents: () => events })
+  assert.equal(found.summarySeq, 1)
+  assert.equal(found.summary[0].text, 'old')
+})
 
 test('handoff text frames context as untrusted and preserves source reference', () => {
   const text = buildHandoffText({

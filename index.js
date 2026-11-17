@@ -13,8 +13,24 @@ export const inject = [
   'workingDirectory',
 ]
 
-const DEFAULT_MAX_RECENT_TURN_CHARS = 60_000
+const DEFAULT_MAX_RECENT_TURN_CHARS = 200_000
 const active = new Map()
+
+export function latestSuccessfulCompaction(session) {
+  const events = session.snapshotEvents()
+  const ended = new Set()
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event.type === 'compaction/end' && event.data.error === undefined) {
+      ended.add(event.data.compactionId)
+      continue
+    }
+    if (event.type === 'compaction/summary' && ended.has(event.data.compactionId)) {
+      return { summary: event.data.summary, summarySeq: event.seq }
+    }
+  }
+  return undefined
+}
 
 async function findArchive(sessionId) {
   const root = process.env.DSH_HOME ? join(process.env.DSH_HOME, 'sessions') : undefined
@@ -58,9 +74,6 @@ async function createHandoff(ctx, invocation, config) {
   if (active.has(source.id)) return { kind: 'error', text: 'A Session handoff is already running.' }
   const operation = (async () => {
     try {
-      const compacted = await ctx.compaction.compactNow(source, invocation.signal, invocation.commandId)
-      if (compacted === null) return { kind: 'error', text: 'No compactable history yet.' }
-
       const recentTurn = renderRecentTurn(latestCompletedTurn(source.session))
       const maxChars = Number.isSafeInteger(config?.maxRecentTurnChars)
         ? config.maxRecentTurnChars
@@ -70,6 +83,12 @@ async function createHandoff(ctx, invocation, config) {
           kind: 'error',
           text: `The most recent completed turn is ${recentTurn.length} characters, above the configured ${maxChars} character handoff limit.`,
         }
+      }
+
+      let compacted = latestSuccessfulCompaction(source.session)
+      if (compacted === undefined) {
+        compacted = await ctx.compaction.compactNow(source, invocation.signal, invocation.commandId)
+        if (compacted === null) return { kind: 'error', text: 'No compactable history yet.' }
       }
 
       const summary = textOfBlocks(compacted.summary)
