@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-session-handoff",
-  "version": "0.1.1",
+  "version": "0.2.2",
   "description": "Continue a compacted conversation in a clean lightweight Session",
   "private": true,
   "type": "module",

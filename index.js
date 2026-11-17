@@ -1,8 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
-import { ManualCompactionError } from '@deepseek-ai/dsh-compaction'
 import { buildHandoffText, latestCompletedTurn, renderRecentTurn, textOfBlocks } from './lib/handoff.js'
 
 export const name = 'session-handoff'
@@ -40,7 +38,7 @@ async function findArchive(sessionId) {
 }
 
 function expectedFailure(error) {
-  if (!(error instanceof ManualCompactionError)) return undefined
+  const code = error instanceof Error && typeof error.code === 'string' ? error.code : undefined
   const text = {
     busy: 'The Session must be idle before a lightweight handoff can be created.',
     cancelled: 'Session handoff was cancelled.',
@@ -48,7 +46,7 @@ function expectedFailure(error) {
     summary: 'Compaction could not produce a useful checkpoint.',
     commit: 'Compaction did not finish cleanly; no new Session was created.',
     persistence: 'Compaction completed but could not be saved; no new Session was created.',
-  }[error.code]
+  }[code]
   return text === undefined ? undefined : { kind: 'error', text }
 }
 
@@ -112,7 +110,6 @@ async function createHandoff(ctx, invocation, config) {
 
 export function apply(ctx, config = {}) {
   ctx.effect(() => ctx.commands.register({
-    definitionId: CommandDefinitionId('@local/dsh-session-handoff'),
     name: 'handoff',
     description: 'Compact and continue in a clean lightweight Session',
     recordInput: false,
