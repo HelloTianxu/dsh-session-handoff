@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-session-handoff",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Continue a compacted conversation in a clean lightweight Session",
   "private": true,
   "type": "module",
@@ -23,6 +23,7 @@
   ],
   "scripts": {
     "test": "node --test tests/*.test.mjs",
+    "test:coverage": "node --experimental-test-coverage --test-coverage-include=index.js --test-coverage-include=client.js --test-coverage-include=lib/*.js --test-coverage-lines=95 --test-coverage-branches=95 --test-coverage-functions=95 --test tests/*.test.mjs",
     "check": "node --check index.js && node --check client.js"
   },
   "dsh": {

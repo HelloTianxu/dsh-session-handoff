@@ -1,137 +1,136 @@
-import { randomUUID } from 'node:crypto'
-import { readdir } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { buildHandoffText, latestCompletedTurn, renderRecentTurn, textOfBlocks } from './lib/handoff.js'
+import { buildHandoffText, textOfBlocks } from './lib/handoff.js'
+import { checkpointAndDelta, boundedCheckpoint } from './lib/incremental.js'
 
 export const name = 'session-handoff'
-export const inject = [
-  'agents',
-  'commands',
-  'compaction',
-  'sessionController',
-  'sessions',
-  'workingDirectory',
-]
+export const inject = ['agents', 'commands', 'llm', 'sessionController', 'sessions', 'workingDirectory']
 
-const DEFAULT_MAX_RECENT_TURN_CHARS = 200_000
-const active = new Map()
+const message = (role, content, source) => ({ id: randomUUID(), role, content, source })
+const errorText = error => error instanceof Error ? error.message : String(error)
 
-export function latestSuccessfulCompaction(session) {
-  const events = session.snapshotEvents()
-  const ended = new Set()
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]
-    if (event.type === 'compaction/end' && event.data.error === undefined) {
-      ended.add(event.data.compactionId)
-      continue
+/** Use a real, model-free driver turn; never invent turn numbers. */
+export async function admitHandoff(target, handoff, sourceId) {
+  const input = message('user', [{ type: 'text', text: handoff }], {
+    kind: 'session-handoff', form: 'notice',
+    summary: '续接上下文已载入：摘要、未覆盖增量与旧会话引用。发送下一条消息即可继续。',
+    sourceSessionId: sourceId, version: 3,
+  })
+  let admitted = false
+  const dispose = target.ctx.on('agent/pre-step', (payload) => {
+    // This scoped listener exists only for initialization. Fail closed rather
+    // than allowing an unrelated or changed batch to reach the provider.
+    if (payload.agent !== target || !payload.messages.some(m => m.id === input.id)
+        || payload.messages.some(m => m.id !== input.id && m.source.kind === 'user')) {
+      return { kind: 'reject' }
     }
-    if (event.type === 'compaction/summary' && ended.has(event.data.compactionId)) {
-      return { summary: event.data.summary, summarySeq: event.seq }
-    }
+    target.session.append([
+      ['system/message', { turn: payload.turn, step: payload.step,
+        message: message('system', [], { kind: 'system-prompt' }) }, { surfaceOp: 'append' }],
+      ...payload.messages.map(m => ['user/message', m, { surfaceOp: 'append' }]),
+    ])
+    admitted = true
+    // The driver's documented empty initial batch closes its real turn without
+    // opening a step or invoking a model. Its next turn fills the empty head.
+    return { kind: 'enter', messages: [] }
+  })
+  try {
+    target.followup(input)
+    await target.whenIdle()
+    if (!admitted) throw new Error('Target initialization did not admit the handoff.')
+  } finally {
+    dispose()
   }
-  return undefined
+  return input.id
 }
 
-async function findArchive(sessionId) {
-  const root = process.env.DSH_HOME ? join(process.env.DSH_HOME, 'sessions') : undefined
-  if (root === undefined) return undefined
-  const pending = [root]
-  let visited = 0
-  while (pending.length > 0 && visited < 10_000) {
-    const directory = pending.pop()
-    visited += 1
-    let entries
-    try { entries = await readdir(directory, { withFileTypes: true }) } catch { continue }
-    for (const entry of entries) {
-      const path = join(directory, entry.name)
-      if (entry.isDirectory()) {
-        if (entry.name === sessionId) return join(path, 'session.v4.jsonl.zstd')
-        pending.push(path)
-      }
-    }
-  }
-  return undefined
+function assertUnchanged(source, seq, signal) {
+  signal.throwIfAborted()
+  if (source.status !== 'idle') throw new Error('The source Session must be idle.')
+  if (source.session.seq !== seq) throw new Error('The source Session changed during handoff. Retry when it is idle.')
 }
 
-function expectedFailure(error) {
-  const code = error instanceof Error && typeof error.code === 'string' ? error.code : undefined
-  const text = {
-    busy: 'The Session must be idle before a lightweight handoff can be created.',
-    cancelled: 'Session handoff was cancelled.',
-    changed: 'The Session changed while it was being compacted. Retry when it is idle.',
-    summary: 'Compaction could not produce a useful checkpoint.',
-    commit: 'Compaction did not finish cleanly; no new Session was created.',
-    persistence: 'Compaction completed but could not be saved; no new Session was created.',
-  }[code]
-  return text === undefined ? undefined : { kind: 'error', text }
+function verifyTarget(record) {
+  const found = record.target.session.deriveMessages().find(m => m.id === record.messageId)
+  if (!found || found.role !== 'user' || found.source.kind !== 'session-handoff'
+      || textOfBlocks(found.content) !== record.handoff) {
+    throw new Error('Target history does not contain the exact committed handoff.')
+  }
 }
 
-async function createHandoff(ctx, invocation, config) {
-  if (invocation.rawInput.trim().length > 0) {
-    return { kind: 'error', text: 'Usage: /handoff (no arguments)' }
-  }
-  const source = invocation.agent
-  if (active.has(source.id)) return { kind: 'error', text: 'A Session handoff is already running.' }
-  const operation = (async () => {
+/** State belongs to one plugin installation, never leaks between profiles. */
+export function createHandoffHandler(ctx) {
+  const active = new Set()
+  const attempts = new Map()
+  return async invocation => {
+    const { agent: source, signal } = invocation
+    if (invocation.rawInput.trim()) return { kind: 'error', text: 'Usage: /handoff (no arguments)' }
+    if (active.has(source.id)) return { kind: 'error', text: 'A Session handoff is already running.' }
+    active.add(source.id)
+    let record
     try {
-      const recentTurn = renderRecentTurn(latestCompletedTurn(source.session))
-      const maxChars = Number.isSafeInteger(config?.maxRecentTurnChars)
-        ? config.maxRecentTurnChars
-        : DEFAULT_MAX_RECENT_TURN_CHARS
-      if (recentTurn.length > maxChars) {
-        return {
-          kind: 'error',
-          text: `The most recent completed turn is ${recentTurn.length} characters, above the configured ${maxChars} character handoff limit.`,
-        }
-      }
-
-      let compacted = latestSuccessfulCompaction(source.session)
-      if (compacted === undefined) {
-        compacted = await ctx.compaction.compactNow(source, invocation.signal, invocation.commandId)
-        if (compacted === null) return { kind: 'error', text: 'No compactable history yet.' }
-      }
-
-      const summary = textOfBlocks(compacted.summary)
-      const archive = await findArchive(source.id)
+      const seq = source.session.seq
+      assertUnchanged(source, seq, signal)
+      const captured = checkpointAndDelta(source.session)
+      if (!captured.summary && !captured.delta) throw new Error('No conversation history to hand off.')
       const cwd = ctx.workingDirectory.get(source.session)
-      const preset = ctx.get('agentPresets')?.presetForSession(source.session) ?? undefined
-      const created = await ctx.sessionController.create({ cwd, ...(preset == null ? {} : { agentPreset: preset }) })
-      const target = ctx.agents.get(created.sessionId)
-      if (target === undefined) throw new Error(`new Session ${created.sessionId} has no live Agent`)
-
+      const preset = ctx.get('agentPresets')?.presetForSession(source.session)
+      const workspace = ctx.get('workspaceRegistry')?.list().find(item => item.sessionIds.includes(source.id))
       const selected = source.model.current()
-      if (selected !== undefined) target.model.select(selected)
-      const handoff = buildHandoffText({
-        sourceId: source.id,
-        archive,
-        summary,
-        recentTurn,
-        sessionsRoot: process.env.DSH_HOME ? join(process.env.DSH_HOME, 'sessions') : undefined,
-      })
-      target.inject({
-        content: [{ type: 'text', text: handoff }],
-        source: { kind: 'session-handoff', sourceSessionId: source.id, version: 1 },
-      })
-      await ctx.sessions.flush(target.session)
-      return {
-        kind: 'success',
-        text: `Created lightweight Session: ${created.sessionId}`,
-        sourceEventSeq: compacted.summarySeq,
+      if (!selected) throw new Error('No model selected for the target Session.')
+      const key = createHash('sha256').update(JSON.stringify({ captured, cwd, preset, selected, workspace: workspace?.id })).digest('hex')
+      record = attempts.get(source.id)
+      if (record && record.key !== key) {
+        throw new Error(`A previous target ${record.id} exists for different source content. Review it before retrying.`)
       }
+      if (!record) {
+        const reduced = await boundedCheckpoint(ctx, source, signal, captured)
+        assertUnchanged(source, seq, signal)
+        const handoff = buildHandoffText({ sourceId: source.id, summary: reduced.summary,
+          recentTurn: reduced.delta,
+          sessionsRoot: process.env.DSH_HOME ? join(process.env.DSH_HOME, 'sessions') : undefined })
+        record = { key, id: `session-${randomUUID()}`, handoff }
+        attempts.set(source.id, record)
+      }
+      if (!record.target) {
+        // Named creation makes response-loss retries reuse the same blank.
+        const created = await ctx.sessionController.create({ sessionId: record.id,
+          ...(workspace ? { workspaceId: workspace.id } : { cwd }),
+          ...(preset == null ? {} : { agentPreset: preset }) })
+        record.id = created.sessionId
+        record.target = ctx.agents.get(record.id)
+        if (!record.target) throw new Error('Created Session has no live Agent.')
+      }
+      const target = record.target
+      assertUnchanged(source, seq, signal)
+      if (target.status !== 'idle') throw new Error('The target Session is busy; retry when idle.')
+      if (!record.messageId) {
+        if (record.admissionStarted) throw new Error('Target initialization previously failed; review the named target before retrying.')
+        if (ctx.workingDirectory.get(target.session) !== cwd) await ctx.workingDirectory.set(target, cwd, signal)
+        target.model.select(selected)
+        assertUnchanged(source, seq, signal)
+        record.admissionStarted = true
+        record.messageId = await admitHandoff(target, record.handoff, source.id)
+      }
+      assertUnchanged(source, seq, signal)
+      verifyTarget(record)
+      await ctx.sessions.flush(target.session)
+      assertUnchanged(source, seq, signal)
+      verifyTarget(record)
+      return { kind: 'success', text: `Created lightweight Session: ${record.id}` }
     } catch (error) {
-      if (invocation.signal.aborted) return { kind: 'error', text: 'Session handoff was cancelled.' }
-      return expectedFailure(error) ?? { kind: 'error', text: `Session handoff failed: ${error instanceof Error ? error.message : String(error)}` }
+      const detail = signal.aborted ? 'Session handoff was cancelled.' : errorText(error)
+      return { kind: 'error', text: `Session handoff failed: ${detail}${record ? ` Target: ${record.id}; no navigation performed.` : ''}` }
+    } finally {
+      active.delete(source.id)
     }
-  })()
-  active.set(source.id, operation)
-  try { return await operation } finally { active.delete(source.id) }
+  }
 }
 
-export function apply(ctx, config = {}) {
+export function apply(ctx) {
+  const handler = createHandoffHandler(ctx)
   ctx.effect(() => ctx.commands.register({
-    name: 'handoff',
-    description: 'Compact and continue in a clean lightweight Session',
-    recordInput: false,
-    handler: invocation => createHandoff(ctx, invocation, config),
+    name: 'handoff', description: 'Continue from the active checkpoint and uncovered history',
+    recordInput: false, handler,
   }), 'session-handoff command')
 }
