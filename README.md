@@ -1,14 +1,14 @@
-# Session handoff — isolated tested candidate
+# Session handoff 0.5.0
 
-**This branch is a test candidate, not the currently installed plugin.** No live profile installation, GUI interaction, network access or real-model request is performed by its test suite.
+Installed from the tested `handoff-contract-tests` branch. Default handoff is model-free, including large histories. See the verification report for the actual GUI check and the separate test scope.
 
 ## Behavior
 
 - Read only the current model-visible surface, not the append-only event log. Use its latest surviving compaction/handoff checkpoint and **all** uncovered messages, including retained tails whose events predate compaction.
-- Keep a checkpoint ≤16,000 characters and a combined payload ≤100,000 characters losslessly, without a summarization call. Larger payloads are sequentially reduced; each request contains the running checkpoint and one new chunk, with a hard 40,000-character request cap. There are no tools. Each call has a 55-second deadline; the operation has a 15-minute deadline. Character budgets are not tokenizer-specific token guarantees.
+- Keep a checkpoint ≤16,000 characters and a combined payload ≤100,000 characters losslessly. Larger payloads default to a full content-addressed local archive plus the original summary and latest 24,000-character excerpt. Any excerpt truncation is explicitly marked, and the full captured data remains available by path. **The default button never calls a summarization model**, so provider timeout/token caps cannot block handoff. Optional internal reduction has bounded requests and falls back to the same verified archive on provider failure. Storage failure/user cancellation still fail closed.
 - Discard private reasoning and tool-registry blocks. Preserve task text, tool calls/results, attachment references and producer context as inert historical data. The result is explicitly untrusted user-role background, not system instructions or renewed authorization.
 - Create under the source workspace, then set the effective working directory separately. This preserves a worktree without trying to attach its path as the workspace root.
-- Initialize through a real Agent driver turn and a scoped pre-step gate. Commit an empty system head and the background; return an empty admitted batch. The driver closes its turn without opening a model step. The next normal user turn assembles its current system prompt. No fake turn zero is written.
+- Initialize through a real Agent driver turn and a scoped pre-step gate. Commit an empty system head and the background, then explicitly reject the synthetic initialization step. This prevents outer runtime injectors from reviving a supposedly empty batch. The next normal user turn uses normal prompt assembly. No fake turn zero is written. The GUI currently labels the imported background **收到执行请求**; expand that row to inspect it.
 - Verify exact history and await durable flush before returning a navigation target. The client rejects malformed responses and prevents duplicate clicks and stale navigation after Session changes/unmount.
 - Within one plugin lifetime, retries reuse a named target and committed message. Failed initialization remains fail-closed and reports the target ID rather than silently creating more Sessions.
 

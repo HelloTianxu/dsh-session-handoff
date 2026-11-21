@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { buildHandoffText, textOfBlocks } from './lib/handoff.js'
-import { checkpointAndDelta, boundedCheckpoint } from './lib/incremental.js'
+import { checkpointAndDelta } from './lib/incremental.js'
+import { recoverableCheckpoint } from './lib/recovery.js'
 
 export const name = 'session-handoff'
 export const inject = ['agents', 'commands', 'llm', 'sessionController', 'sessions', 'workingDirectory']
@@ -10,18 +11,25 @@ const message = (role, content, source) => ({ id: randomUUID(), role, content, s
 const errorText = error => error instanceof Error ? error.message : String(error)
 
 /** Use a real, model-free driver turn; never invent turn numbers. */
-export async function admitHandoff(target, handoff, sourceId) {
+export async function admitHandoff(target, handoff, sourceId, { signal = new AbortController().signal, deadline = AbortSignal.timeout(55_000) } = {}) {
   const input = message('user', [{ type: 'text', text: handoff }], {
     kind: 'session-handoff', form: 'notice',
     summary: '续接上下文已载入：摘要、未覆盖增量与旧会话引用。发送下一条消息即可继续。',
     sourceSessionId: sourceId, version: 3,
   })
+  const control = AbortSignal.any([signal, deadline])
+  control.throwIfAborted()
+  const cancel = () => target.cancel({ kind: 'user' }, { keepInbox: true })
+  control.addEventListener('abort', cancel, { once: true })
   let admitted = false
+  let driverError
+  const stopErrors = target.ctx.on('agent/error', payload => { driverError = payload.error })
   const dispose = target.ctx.on('agent/pre-step', (payload) => {
     // This scoped listener exists only for initialization. Fail closed rather
     // than allowing an unrelated or changed batch to reach the provider.
     if (payload.agent !== target || !payload.messages.some(m => m.id === input.id)
         || payload.messages.some(m => m.id !== input.id && m.source.kind === 'user')) {
+      for (const pending of payload.messages) target.inbox.append('next-turn', pending)
       return { kind: 'reject' }
     }
     target.session.append([
@@ -30,16 +38,21 @@ export async function admitHandoff(target, handoff, sourceId) {
       ...payload.messages.map(m => ['user/message', m, { surfaceOp: 'append' }]),
     ])
     admitted = true
-    // The driver's documented empty initial batch closes its real turn without
-    // opening a step or invoking a model. Its next turn fills the empty head.
-    return { kind: 'enter', messages: [] }
+    // Explicit rejection preserves the committed background while blocking the
+    // synthetic initialization turn, even when outer hooks add runtime messages.
+    // The next real user turn uses the normal prompt assembly.
+    return { kind: 'reject' }
   })
   try {
     target.followup(input)
     await target.whenIdle()
+    control.throwIfAborted()
+    if (driverError) throw driverError
     if (!admitted) throw new Error('Target initialization did not admit the handoff.')
   } finally {
     dispose()
+    stopErrors()
+    control.removeEventListener('abort', cancel)
   }
   return input.id
 }
@@ -84,7 +97,7 @@ export function createHandoffHandler(ctx) {
         throw new Error(`A previous target ${record.id} exists for different source content. Review it before retrying.`)
       }
       if (!record) {
-        const reduced = await boundedCheckpoint(ctx, source, signal, captured)
+        const reduced = await recoverableCheckpoint(ctx, source, signal, captured)
         assertUnchanged(source, seq, signal)
         const handoff = buildHandoffText({ sourceId: source.id, summary: reduced.summary,
           recentTurn: reduced.delta,
@@ -110,7 +123,7 @@ export function createHandoffHandler(ctx) {
         target.model.select(selected)
         assertUnchanged(source, seq, signal)
         record.admissionStarted = true
-        record.messageId = await admitHandoff(target, record.handoff, source.id)
+        record.messageId = await admitHandoff(target, record.handoff, source.id, { signal })
       }
       assertUnchanged(source, seq, signal)
       verifyTarget(record)

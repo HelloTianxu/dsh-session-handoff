@@ -1,47 +1,56 @@
-# Verification — 2026-11-18
+# Verification — 2026-11-21 — installed 0.5.0
 
-## Scope and results
+## Final automated results
 
-Tested candidate branch: `handoff-contract-tests`; DSH `0.2.2-rc.3`, bundled Electron Node `v24.21.0`.
+All shipped executable JavaScript is included. Thresholds: lines/branches/functions each >=95%, enforced with nonzero exit on failure. No production coverage exclusions.
 
-98 tests passed, zero failed, zero skipped. Coverage gates require all three totals ≥95% and exit nonzero otherwise.
+- **160/160 tests passed**, zero failed/skipped.
+- **Lines 100%, branches 99.22%, functions 100%.** Host branches 97.50%; Client/handoff/incremental/recovery branches 100%.
+- **20/20 repeated stability batches passed**. Each includes 100 actual installed AgentLoop imports and subsequent stub-provider requests: **2000/2000 driver experiments passed**.
+- This is 100% observed pass rate for the specified experiment, not a guarantee over every possible environment/fault.
 
-| Production file | Lines | Branches | Functions |
-| --- | ---: | ---: | ---: |
-| `client.js` | 100% | 100% | 100% |
-| `index.js` | 100% | 97.33% | 100% |
-| `lib/handoff.js` | 100% | 100% | 100% |
-| `lib/incremental.js` | 100% | 100% | 100% |
-| **Total** | **100%** | **99.00%** | **100%** |
+[Raw coverage](coverage.txt) · [Repeated batches](stability.txt) · [Reproduction](../README.md#tests).
 
-The include list covers every shipped executable JavaScript source, not selected helper functions. No production coverage-ignore directives were added. Unused legacy snapshot scanning and rendering utilities were removed rather than retained as misleading alternate paths.
+## Enumerated fault matrix (all tested)
 
-Full output: [coverage.txt](coverage.txt). Reproduction command: [README](../README.md#tests).
+1. Model timeout/internal abort/token cap/network errors/missing or invalid terminal finish/late stream data/empty or oversized output: optional reducer fails safely; recovery stores complete original strings and returns an explicitly bounded archive-backed handoff. The default button bypasses model reduction entirely.
+2. User cancellation before/during reducer/archive/initialization/flush: never reports successful handoff. Initialization cancellation asks the actual target driver to stop and keeps its inbox.
+3. Disk read/mkdir/write/verification failures, content-addressed collision/corrupt existing data and create race: no false success; identical existing archive reused; write failure reported.
+4. Missing Host DSH_HOME: falls back to the local default user `.dsh` directory; invalid explicit paths rejected.
+5. Source busy/changed/no history/no model, wrong command arguments: rejected before unsafe publication.
+6. Create response loss/missing live target/busy target/cwd-set failure/flush failure: stable named retry or explicit failure; no automatic duplicate handoff message.
+7. Committed target history missing/wrong role/source/content and driver error after admission: rejected.
+8. Concurrent human message: restored to pending next-turn inbox rather than silently lost. Default model-free initialization does not dispatch a model.
+9. Outer third-party context injector: explicit reject cannot be revived by a compliant injector that preserves reject decisions. Tested with installed AgentLoop.
+10. Client malformed results/transport errors/navigation errors/same-tick duplicate clicks/source change/unmount/stale response: no unsafe or stale navigation.
 
-## Regression coverage
+Real filesystem tests use scoped temporary directories and remove them in finally; production archive files are intentional deliverables, not temporary test residue.
 
-- Worktree mismatch: creation uses workspace identity; effective cwd is changed separately. Optional services, unmatched workspace and missing preset are exercised.
-- Blank target: tests execute **the installed `AgentLoop`, `AgentRegistry`, `SessionStore` and `SessionProjectionRegistry`**, not a reimplementation. Imported content becomes a committed user-role message in real completed turn 1; no step, provider preparation, or stream occurs during initialization.
-- Blank list projection: the exact installed pure `applySessionListMetadata` function is loaded from shipped source (type annotations stripped), and folds the real recorded events to `blank:false`.
-- Following user input: the real driver executes turn 2 with a stub provider. Both in-history-system and head-only capabilities are tested. In-history routes append the normal prompt after the import; head-only routes replace the empty head. Assertions check exact message order, content and event operations. No real provider is contacted.
-- Restoring a Session reconstructs the same model-visible history via real DSH Session APIs. This is logical event restore, not a test of physical Zstandard codec or fsync/crash recovery.
-- 900,000-character increment: stream stub verifies each new chunk is consumed exactly once, request size ≤40,000 characters, previous checkpoint is reused, and no tool schemas or full old log are passed.
-- Stream protocol: text delta/block-end ordering, reasoning exclusion, output cap, empty output, provider errors, invalid/missing/duplicate finish, cancellation and fresh per-call/global deadlines.
-- Failure paths: source drift/busy, create response loss with stable target identity, absent/busy target, cwd error, failed admission, flush failure with same message on retry, exact history corruption, pre/mid-flight cancellation.
-- Client: actual classic-script module executed in `vm` with a minimal React hook scheduler; registration/disposal, error rendering, malformed responses, same-tick duplicate clicks, navigation/unmount races and retry behavior are asserted. This is not a browser/React renderer integration test.
+## Actual installation and GUI verification
 
-## Bugs caught during this work
+The old install pointed to the untested root checkout's 0.4.0 implementation (55 seconds for the entire reducer and 4096 output tokens). Installed 0.5.0 now points to the tested worktree. No dependencies downloaded.
 
-The original baseline was lines 89.29%, branches 63.64%; it did not include Client code. The previous 7/11 passing tests missed real API behavior.
+Actual installed verification found and corrected TWO bugs absent from the initial test environment:
 
-The real-driver work also caught a directory-change regression: `workingDirectory.set` can queue a next-step notice, and the driver combines it with the waking handoff. A gate expecting exactly one message rejected valid worktree initialization. The fixed gate preserves non-human context in its original order, rejects unrelated human input, and the two real-driver route tests include the queued directory notice.
+- Host process lacks DSH_HOME even though Bash tool environment supplies it. Added default-home regression.
+- Third-party pre-step injection replenished an empty admitted batch and launched a model. Replaced empty enter with explicit reject; added outer-injector test. The earlier failed verification created target `session-4af42228-4da5-4c2a-a00f-6ad745ee67fc`; it ran two read commands and ended. This was NOT counted as successful final verification.
 
-The real-driver test also disproved an initial assumption that every route replaces the empty system head on its first normal request: in-history capable routes legitimately append the prompt. The final assertions follow installed behavior and check both route capabilities instead of weakening to “request exists.”
+Final successful source: `session-0233958e-5211-43af-9f3b-94553b19d876` (Pico 利用).
+Final target: `session-f93b6d91-0d54-4edd-a6f0-39f4a4d131be`.
 
-## Explicitly not claimed
+Verified its physical Zstandard archive contains:
+- committed system placeholder and handoff user/message;
+- closed turn with blocked initialization step;
+- **no step/start, request/header, assistant/message or tool/call**;
+- handoff payload **37,673 characters**;
+- verified local full archive: prior checkpoint **12,212 characters**, uncovered delta **794,270 characters**.
 
-- No installation of this candidate into the user's live profile, and no new GUI or real-model verification after the request to stop live changes.
-- No proof of semantic summary quality from mock outputs.
-- No crash-durable idempotency; retries are deduplicated within one plugin lifetime only.
-- No automatic compaction migration, explicit permission inheritance, or guaranteed absence of third-party initialization-hook effects.
-- Earlier 0.4.0 code in the installed source checkout remains separate from this candidate. Do not interpret this report as validation of that installed code.
+GUI navigated to target. Expanded **收到执行请求 14:06** displays `# Previous Session Handoff`, prior summary and archive-backed excerpt. Page refresh retains the target and imported row. No actual subsequent user prompt was sent to the live target; subsequent-turn behavior is verified with installed real driver and stub provider only.
+
+## Remaining limitations
+
+- No global promise of “all possible exceptions” or summary semantic quality.
+- Default large handoff is archive-backed, not a newly model-merged summary. The full incremental history is preserved on disk; only a marked recent excerpt is immediately in context.
+- Crash-durable deduplication and atomic fsync publication are not implemented; idempotency is scoped to plugin lifetime. Partial/corrupt archive writes are detected, not auto-repaired.
+- Arbitrary third-party hooks that deliberately override reject or have pre-gate side effects are not controllable by this plugin.
+- Automatic compaction migration/suggestion and explicit source permission migration remain unimplemented.

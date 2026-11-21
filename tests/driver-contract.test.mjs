@@ -69,7 +69,39 @@ installedTest('concurrent human input is rejected rather than silently consumed 
   assert.equal(calls.prepare, 0)
   assert.equal(calls.stream, 0)
   assert.deepEqual(target.session.deriveMessages(), [])
+  assert.equal(target.inbox.nextTurn.some(m => m.source.kind === 'user' && m.content[0].text === 'NEW HUMAN INPUT'), true)
   assert.equal(target.session.snapshotEvents().at(-1).data.reason.kind, 'blocked')
+})
+
+installedTest('outer injector cannot revive an intentionally blocked import', { timeout: 15000 }, async t => {
+  const { ctx, calls } = await fixture(t)
+  const target = await ctx.agentLoop.create('outer-injector', { provider: 'contract-only', model: 'never-network' })
+  target.ctx.on('agent/pre-step', async (_payload, next) => {
+    const result = await next()
+    if (result.kind === 'reject') return result
+    return { ...result, messages: [...result.messages, createUserMessage({ content: [{ type: 'text', text: 'PLUGIN RUNTIME CONTEXT' }], source: { kind: 'runtime-context' } })] }
+  })
+  await admitHandoff(target, 'SAFE HANDOFF', 'source')
+  assert.equal(calls.prepare, 0)
+  assert.equal(calls.stream, 0)
+  assert.equal(target.session.snapshotEvents().at(-1).data.reason.kind, 'blocked')
+})
+
+installedTest('stability: 100 real driver imports and continuations with zero initialization model calls', { timeout: 15000 }, async t => {
+  const { ctx, calls } = await fixture(t)
+  for (let i = 0; i < 100; i++) {
+    const target = await ctx.agentLoop.create(`stability-target-${i}`, { provider: 'contract-only', model: 'never-network' })
+    const before = calls.prepare
+    await admitHandoff(target, `CONTEXT-${i}`, `source-${i}`)
+    assert.equal(calls.prepare, before)
+    assert.equal(target.session.snapshotEvents().reduce(applyMetadata, { blank: true, lastPromptAt: null }).blank, false)
+    target.followup(createUserMessage({ content: [{ type: 'text', text: `NEXT-${i}` }], source: { kind: 'user' } }))
+    await target.whenIdle()
+    assert.equal(calls.prepare, before + 1)
+    assert.ok(calls.requests.at(-1).messages.some(m => m.content[0]?.text === `CONTEXT-${i}`))
+  }
+  assert.deepEqual(calls.errors, [])
+  assert.equal(calls.stream, 100)
 })
 
 for (const mode of ['in-history', undefined]) installedTest(`real driver model-free import and first normal request (${mode ?? 'head-only'})`, { timeout: 15000 }, async t => {
@@ -86,7 +118,7 @@ for (const mode of ['in-history', undefined]) installedTest(`real driver model-f
   const events = target.session.snapshotEvents()
   assert.equal(events.reduce(applyMetadata, { blank: true, lastPromptAt: null }).blank, false)
   assert.deepEqual(events.filter(e => e.type === 'turn/start').map(e => e.data.turn), [1])
-  assert.deepEqual(events.filter(e => e.type === 'turn/end').map(e => e.data), [{ turn: 1, reason: { kind: 'completed' } }])
+  assert.deepEqual(events.filter(e => e.type === 'turn/end').map(e => e.data), [{ turn: 1, reason: { kind: 'blocked' } }])
   assert.equal(events.some(e => /^(step\/|request\/|assistant\/)/.test(e.type)), false)
   assert.equal(events.some(e => e.data.turn === 0), false)
   const head = events.find(e => e.type === 'system/message')

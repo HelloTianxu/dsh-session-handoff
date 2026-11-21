@@ -9,17 +9,22 @@ const require = createRequire(`${process.env.DSH_INSTALL_DIR}/package.json`)
 const { Session } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-session')).href)
 const checkpoint = { id: 'checkpoint', role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'Saved checkpoint' }] }
 
-function fixture(options = {}) {
+export function fixture(options = {}) {
   const sourceSession = Session.create('source')
   if (!options.empty) sourceSession.append('user/message', checkpoint, { surfaceOp: 'append' })
   const targetSession = Session.create('target')
   const calls = [], knobs = { ...options }
   const abort = new AbortController()
-  let hook, drive, cwd = '/workspace', turns = 0
+  let hook, errorHook, drive, cwd = '/workspace', turns = 0
   const target = {
     id: 'target', status: 'idle', session: targetSession,
     model: { select: selection => calls.push(['model', selection]) },
-    ctx: { on: (name, callback) => { assert.equal(name, 'agent/pre-step'); hook = callback; return () => { hook = undefined; calls.push(['dispose']) } } },
+    cancel: () => calls.push(['cancel']),
+    ctx: { on: (name, callback) => {
+      if (name === 'agent/error') { errorHook = callback; return () => { errorHook = undefined } }
+      assert.equal(name, 'agent/pre-step'); hook = callback; return () => { hook = undefined; calls.push(['dispose']) }
+    } },
+    inbox: { append: (queue, input) => calls.push(['requeue', queue, input]) },
     followup(input) {
       calls.push(['followup'])
       if (knobs.followupError) throw knobs.followupError
@@ -31,6 +36,7 @@ function fixture(options = {}) {
         targetSession.append('turn/start', { turn })
         const payload = { agent: knobs.wrongAgent ? {} : target, messages: knobs.wrongMessage ? [] : [input], turn, step: 1 }
         const decision = hook(payload)
+        if (knobs.driverError) errorHook({ error: knobs.driverError })
         assert.ok(['enter', 'reject'].includes(decision.kind))
         if (decision.kind === 'enter') assert.deepEqual(decision.messages, [])
         targetSession.append('turn/end', { turn, reason: { kind: decision.kind === 'enter' ? 'completed' : 'blocked' } })
@@ -75,7 +81,7 @@ test('worktree belongs to source workspace while effective cwd stays worktree; r
   assert.match(messages[0].content[0].text, /Saved checkpoint/)
   const events = f.targetSession.snapshotEvents()
   assert.equal(events[0].type, 'turn/start'); assert.equal(events[0].data.turn, 1)
-  assert.equal(events.at(-1).type, 'turn/end')
+  assert.equal(events.at(-1).data.reason.kind, 'blocked')
   assert.equal(events.some(e => e.type === 'step/start'), false)
   const restored = Session.create('restore', JSON.parse(JSON.stringify(events)))
   assert.deepEqual(restored.deriveMessages(), messages)
@@ -201,6 +207,43 @@ test('cancellation or drift during flush never publishes success', async () => {
   assert.match((await f.run()).text, /cancelled/)
   const g = fixture(); g.knobs.flushHook = () => g.source.session.append('turn/start', { turn: 1 })
   assert.match((await g.run()).text, /changed/)
+})
+
+test('initialization cancellation and deadline cancel the driver and never publish success', async () => {
+  for (const which of ['signal', 'deadline']) {
+    const f = fixture()
+    const controller = new AbortController()
+    f.knobs.beforeAdmission = () => controller.abort(new Error('initialization stopped'))
+    await assert.rejects(admitHandoff(f.target, 'context', 'source', { [which]: controller.signal }), /initialization stopped/)
+    assert.equal(f.calls.filter(c => c[0] === 'cancel').length, 1)
+    assert.equal(f.calls.filter(c => c[0] === 'dispose').length, 1)
+  }
+})
+
+test('driver error after history admission never reports successful initialization', async () => {
+  const f = fixture({ driverError: new Error('turn end could not persist') })
+  assert.match((await f.run()).text, /turn end could not persist/)
+})
+
+test('large real filesystem recovery creates a bounded target without any model call', async t => {
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const home = await mkdtemp(join(tmpdir(), 'handoff-host-test-'))
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  t.after(async () => { if (oldHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = oldHome; await rm(home, { recursive: true }) })
+  const f = fixture()
+  const delta = 'UNCOMPRESSED-MARKER '.repeat(50000)
+  f.source.session.append('user/message', { ...checkpoint, id: 'big', source: { kind: 'user' }, content: [{ type: 'text', text: delta }] }, { surfaceOp: 'append' })
+  f.ctx.llm = { stream: () => assert.fail('default handoff must not call a model') }
+  assert.equal((await f.run()).kind, 'success')
+  const text = f.targetSession.deriveMessages()[0].content[0].text
+  assert.ok(text.length < 45000)
+  const path = JSON.parse(/Full captured summary and delta archive: ("[^"]+")/.exec(text)[1])
+  const archived = JSON.parse(await readFile(path, 'utf8'))
+  assert.ok(archived.delta.includes(delta))
+  assert.match(text, /NOT all included in model context/)
 })
 
 test('plugin registration owns a fresh handler', () => {
