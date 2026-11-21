@@ -82,7 +82,10 @@ test('worktree belongs to source workspace while effective cwd stays worktree; r
   const events = f.targetSession.snapshotEvents()
   assert.equal(events[0].type, 'turn/start'); assert.equal(events[0].data.turn, 1)
   assert.equal(events.at(-1).data.reason.kind, 'blocked')
-  assert.equal(events.some(e => e.type === 'step/start'), false)
+  // The fake driver mirrors the real reject path: no driver step is opened, so
+  // the plugin brackets its own messages in one closed initialization step.
+  assert.deepEqual(events.filter(e => /^step\//.test(e.type)).map(e => [e.type, e.data]),
+    [['step/start', { turn: 1, step: 1 }], ['step/end', { turn: 1, step: 1 }]])
   const restored = Session.create('restore', JSON.parse(JSON.stringify(events)))
   assert.deepEqual(restored.deriveMessages(), messages)
   // Same source is idempotent even after success; never another target/message.

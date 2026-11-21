@@ -18,6 +18,22 @@ const { AgentRegistry } = anchor ? await load('@deepseek-ai/dsh-agent') : {}
 const { SessionStore, Session } = anchor ? await load('@deepseek-ai/dsh-session') : {}
 const { SessionProjectionRegistry } = anchor ? await load('@deepseek-ai/dsh-session-projection') : {}
 const { createUserMessage } = anchor ? await load('@deepseek-ai/dsh-llm') : {}
+const { KNOWN_SESSION_EVENT_TYPES } = anchor ? await load('@deepseek-ai/dsh-session') : {}
+// The exact validator the Host runs when it reopens a stored Session. The
+// in-memory Session accepts an invalid relationship; only this refuses it.
+const { restoreReleasedV4Artifact } = anchor ? await load('@deepseek-ai/dsh-session-format-v3-to-v4') : {}
+
+function assertRestorable(session) {
+  // An in-memory Session never carries delegationDepth; the persisted header of
+  // a root Session records 0. Add only the field the store would have written.
+  const header = { ...session.header, delegationDepth: 0 }
+  delete header.type
+  const events = session.snapshotEvents().map((event, index) => {
+    assert.equal(event.seq, index)
+    return JSON.parse(JSON.stringify(event))
+  })
+  restoreReleasedV4Artifact({ header, events, inheritedEventCount: 0 }, KNOWN_SESSION_EVENT_TYPES)
+}
 
 // Execute the exact installed list fold; this pure function is not exported by
 // the package bundle. No hand-copied implementation or synthetic blank rule.
@@ -119,8 +135,14 @@ for (const mode of ['in-history', undefined]) installedTest(`real driver model-f
   assert.equal(events.reduce(applyMetadata, { blank: true, lastPromptAt: null }).blank, false)
   assert.deepEqual(events.filter(e => e.type === 'turn/start').map(e => e.data.turn), [1])
   assert.deepEqual(events.filter(e => e.type === 'turn/end').map(e => e.data), [{ turn: 1, reason: { kind: 'blocked' } }])
-  assert.equal(events.some(e => /^(step\/|request\/|assistant\/)/.test(e.type)), false)
+  // The initialization step is explicit and closed: system/user messages are
+  // legal only inside an open turn and step, and turn/end needs no open step.
+  assert.deepEqual(events.filter(e => /^step\//.test(e.type)).map(e => [e.type, e.data]),
+    [['step/start', { turn: 1, step: 1 }], ['step/end', { turn: 1, step: 1 }]])
+  assert.equal(events.some(e => /^(request\/|assistant\/)/.test(e.type)), false)
   assert.equal(events.some(e => e.data.turn === 0), false)
+  // This is what a restart does; the in-memory Session cannot see the defect.
+  assertRestorable(target.session)
   const head = events.find(e => e.type === 'system/message')
   assert.deepEqual(head.data.message.content, [])
   assert.equal(events.find(e => e.type === 'user/message' && e.data.source.kind === 'session-handoff').data.id, id)
@@ -146,4 +168,5 @@ for (const mode of ['in-history', undefined]) installedTest(`real driver model-f
   assert.deepEqual(update.surfaceOp, mode === 'in-history' ? 'append' : { op: 'replace', startSeq: head.seq, endSeq: head.seq })
   assert.equal(update.data.turn, 2)
   assert.equal(update.data.step, 1)
+  assertRestorable(target.session)
 })

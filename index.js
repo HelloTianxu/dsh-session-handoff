@@ -32,10 +32,20 @@ export async function admitHandoff(target, handoff, sourceId, { signal = new Abo
       for (const pending of payload.messages) target.inbox.append('next-turn', pending)
       return { kind: 'reject' }
     }
+    // A rejecting pre-step never opens a driver step, yet a system message is
+    // only legal inside an open turn *and* step, and turn/end requires no open
+    // step. Bracket the initialization messages in one explicit closed step so
+    // the stored log survives the strict restart validator.
+    const events = target.session.snapshotEvents()
+    const lastStep = events.findLast(e => e.type === 'step/start' || e.type === 'step/end')
+    const open = lastStep?.type === 'step/start'
+      && lastStep.data.turn === payload.turn && lastStep.data.step === payload.step
     target.session.append([
+      ...open ? [] : [['step/start', { turn: payload.turn, step: payload.step }]],
       ['system/message', { turn: payload.turn, step: payload.step,
         message: message('system', [], { kind: 'system-prompt' }) }, { surfaceOp: 'append' }],
       ...payload.messages.map(m => ['user/message', m, { surfaceOp: 'append' }]),
+      ...open ? [] : [['step/end', { turn: payload.turn, step: payload.step }]],
     ])
     admitted = true
     // Explicit rejection preserves the committed background while blocking the

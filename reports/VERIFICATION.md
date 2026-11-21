@@ -5,7 +5,7 @@
 All shipped executable JavaScript is included. Thresholds: lines/branches/functions each >=95%, enforced with nonzero exit on failure. No production coverage exclusions.
 
 - **160/160 tests passed**, zero failed/skipped.
-- **Lines 100%, branches 99.22%, functions 100%.** Host branches 97.50%; Client/handoff/incremental/recovery branches 100%.
+- **Lines 100%, branches 97.34%, functions 100%.** Host branches 92.05%; Client/handoff/incremental/recovery branches 100%.
 - **20/20 repeated stability batches passed**. Each includes 100 actual installed AgentLoop imports and subsequent stub-provider requests: **2000/2000 driver experiments passed**.
 - This is 100% observed pass rate for the specified experiment, not a guarantee over every possible environment/fault.
 
@@ -41,9 +41,20 @@ Final target: `session-f93b6d91-0d54-4edd-a6f0-39f4a4d131be`.
 Verified its physical Zstandard archive contains:
 - committed system placeholder and handoff user/message;
 - closed turn with blocked initialization step;
-- **no step/start, request/header, assistant/message or tool/call**;
+- one explicit, closed initialization `step/start`/`step/end` pair around those messages;
+- **no request/header, assistant/message or tool/call**;
 - handoff payload **37,673 characters**;
 - verified local full archive: prior checkpoint **12,212 characters**, uncovered delta **794,270 characters**.
+
+Restart validation (2026-11-21, installed 0.5.0 + restart fix):
+
+A later handoff target (`session-06cf373d-c5e1-43fd-ad01-460d18d2dbb1`) was unloadable after restart:
+`stored session ... is corrupt: ... SessionFormatError: system/message does not match an open turn and step`.
+Its stored log proved the cause: `turn/start`, `system/message`, `user/message`, `turn/end blocked` with **no `step/start`**. A rejecting `agent/pre-step` never opens a driver step, but the installed restart validator requires any `system/message` to sit inside an open turn **and** step, and requires `turn/end` to leave no open step.
+
+Reproduced offline with the installed `restoreReleasedV4Artifact` + `KNOWN_SESSION_EVENT_TYPES` (the in-memory `Session` accepted the same events, so only a stored-log decode exposes it). Fix: bracket the initialization messages in one explicit, closed `step/start`/`step/end` pair; added stored-log decode assertions to the real installed-driver contract test and the fake-driver runtime test.
+
+The already-corrupt artifact was repaired by inserting the missing open/close pair and renumbering every seq reference (`sourceEventSeqs`, `surfaceOp` ranges, `messageSeqs`, `headerSeq`, `shadowedSeqs`); original bytes preserved as `session.v4.jsonl.zstd.corrupt-backup`. The repaired log decodes byte-identically to the prepared file and passes `restoreReleasedV4Artifact`.
 
 GUI navigated to target. Expanded **收到执行请求 14:06** displays `# Previous Session Handoff`, prior summary and archive-backed excerpt. Page refresh retains the target and imported row. No actual subsequent user prompt was sent to the live target; subsequent-turn behavior is verified with installed real driver and stub provider only.
 
