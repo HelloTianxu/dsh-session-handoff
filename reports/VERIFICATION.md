@@ -56,6 +56,13 @@ Reproduced offline with the installed `restoreReleasedV4Artifact` + `KNOWN_SESSI
 
 The already-corrupt artifact was repaired by inserting the missing open/close pair and renumbering every seq reference (`sourceEventSeqs`, `surfaceOp` ranges, `messageSeqs`, `headerSeq`, `shadowedSeqs`); original bytes preserved as `session.v4.jsonl.zstd.corrupt-backup`. The repaired log decodes byte-identically to the prepared file and passes `restoreReleasedV4Artifact`.
 
+That first repair was still invisible to the running Host, and the Session disappeared from the list. Two physical-log requirements had been missed:
+
+1. The installed reader (`readFirstZstdLine` → `assertZstdHeaderFrame`) requires the **first independently decodable frame to contain exactly the header line**. The first repair compressed the whole log as one frame, so the header frame contained every row and the directory was skipped. The log is now framed like the installed writer: header frame alone, event rows in a following frame.
+2. Inserted events need the mandatory `time` field. `restoreReleasedV4Artifact` does not check it; the installed `decodeStoredLog` refuses `released v2 row N lacks required field time`. The inserted `step/start`/`step/end` now carry the surrounding event timestamps.
+
+Verified with the installed `JsonlSessionPersistence` itself: `list()` includes the target again, and `open()` + `read()` decode all 1679 events with the handoff payload intact. Both broken generations are preserved as `session.v4.jsonl.zstd.corrupt-backup` and `session.v4.jsonl.zstd.frame-broken-backup`. The stored-log regression now reopens the driver's own events through the installed persistence, so a missing `time` or a non-independent header frame fails the suite.
+
 GUI navigated to target. Expanded **收到执行请求 14:06** displays `# Previous Session Handoff`, prior summary and archive-backed excerpt. Page refresh retains the target and imported row. No actual subsequent user prompt was sent to the live target; subsequent-turn behavior is verified with installed real driver and stub provider only.
 
 ## Remaining limitations

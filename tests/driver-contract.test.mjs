@@ -1,8 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire, stripTypeScriptTypes } from 'node:module'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { constants, zstdCompressSync } from 'node:zlib'
 import { pathToFileURL } from 'node:url'
 import { admitHandoff } from '../index.js'
 
@@ -33,6 +35,41 @@ function assertRestorable(session) {
     return JSON.parse(JSON.stringify(event))
   })
   restoreReleasedV4Artifact({ header, events, inheritedEventCount: 0 }, KNOWN_SESSION_EVENT_TYPES)
+}
+
+const persistenceModule = anchor ? await load('@deepseek-ai/dsh-session-persistence-jsonl') : {}
+
+/**
+ * Store the driver's own events the way the installed writer lays them out, then
+ * reopen them through the installed reader. This catches what an in-memory
+ * Session cannot: a header that is not its own frame, or a missing event time.
+ */
+async function assertStoredLogReopens(t, session, id) {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-handoff-log-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  // A Session without cwd is stored under the reader's `_no-cwd` key.
+  const dir = join(root, '_no-cwd', id)
+  mkdirSync(dir, { recursive: true })
+  const header = { ...session.header, delegationDepth: 0 }
+  delete header.type
+  const events = session.snapshotEvents().map(event => JSON.parse(JSON.stringify(event)))
+  const frame = text => zstdCompressSync(Buffer.from(text), { params: { [constants.ZSTD_c_checksumFlag]: 1 } })
+  // The stored first line is the physical header row, which carries `type`.
+  const storedHeader = { type: 'session', ...session.header, delegationDepth: 0 }
+  writeFileSync(join(dir, 'session.v4.jsonl.zstd'), Buffer.concat([
+    frame(`${JSON.stringify(storedHeader)}\n`),
+    frame(events.map(event => `${JSON.stringify(event)}\n`).join('')),
+  ]))
+  const ctx = new Context()
+  await ctx.plugin(persistenceModule, { root, compression: 'zstd' }).await()
+  t.after(async () => { await ctx.fiber.dispose() })
+  const persistence = ctx.get('sessionPersistence')
+  assert.equal((await persistence.list()).some(entry => entry.header.id === id), true)
+  const handle = await persistence.open(id)
+  t.after(async () => { await handle.close() })
+  const stored = Array.from((await handle.read(0, Number.MAX_SAFE_INTEGER)).events)
+  assert.deepEqual(stored.map(event => event.type), events.map(event => event.type))
+  for (const event of stored) assert.equal(typeof event.time, 'number', `${event.type} ${event.seq} lacks time`)
 }
 
 // Execute the exact installed list fold; this pure function is not exported by
@@ -169,4 +206,5 @@ for (const mode of ['in-history', undefined]) installedTest(`real driver model-f
   assert.equal(update.data.turn, 2)
   assert.equal(update.data.step, 1)
   assertRestorable(target.session)
+  await assertStoredLogReopens(t, target.session, target.id)
 })
