@@ -4,12 +4,13 @@ import { createHash } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { recoverableCheckpoint, defaultWriteArchive } from '../lib/recovery.js'
+import { recoverableCheckpoint, defaultWriteArchive, resolveDshHome } from '../lib/recovery.js'
 
 const signal = () => new AbortController().signal
 const source = { id: 'source-session' }
 const small = { summary: 'existing summary', delta: 'new work' }
-const large = { summary: 'original checkpoint', delta: '0123456789'.repeat(10001) }
+const largeEntries = Array.from({ length: 12 }, (_, i) => `### user\nturn-${i}-${'0123456789'.repeat(600)}`)
+const large = { summary: 'original checkpoint', delta: largeEntries.join('\n\n'), entries: largeEntries }
 const fail = error => async () => { throw error }
 function writer() {
   const writes = []
@@ -44,48 +45,104 @@ test('default reducer handles small payload losslessly with no model or storage 
   assert.deepEqual(result, { ...small, degraded: false })
 })
 
-test('small boundary 16000 + 84000 still uses lossless reducer', async () => {
-  const input = { summary: 's'.repeat(16000), delta: 'd'.repeat(84000) }
+test('small boundary 16000 + 32000 still uses lossless inline fast path', async () => {
+  const input = { summary: 's'.repeat(16000), delta: 'd'.repeat(32000) }
   assert.deepEqual(await recoverableCheckpoint({}, source, signal(), input), { ...input, degraded: false })
 })
 
-test('default large input never calls reducer and archives exact original strings', async () => {
+test('default large input never calls reducer, keeps message-aligned recent excerpt, and archives exact original strings', async () => {
   const w = writer(), parent = signal()
-  const result = await recoverableCheckpoint({}, source, parent, large, { ...w, reduce: () => assert.fail('no model') })
+  const result = await recoverableCheckpoint({}, source, parent, { ...large, lineage: ['anc-1'] }, { ...w, reduce: () => assert.fail('no model') })
   assert.equal(result.degraded, true)
   assert.equal(result.reason, 'model-free bounded handoff')
   assert.equal(result.archive, '/verified/archive.json')
   assert.equal(result.summary, large.summary)
-  assert.ok(result.delta.endsWith(large.delta.slice(-24000)))
-  assert.match(result.delta, /omitted UTF-16 range \[0, 76010\)/)
-  assert.match(result.delta, /retained \[76010, 100010\)/)
+  assert.match(result.delta, /turn-11-/)
+  assert.doesNotMatch(result.delta, /turn-0-/)
   assert.match(result.delta, /NOT all included in model context/)
   assert.match(result.delta, /No new model summary was completed/)
-  assert.match(result.delta, /\/verified\/archive.json/)
-  assert.deepEqual(w.writes, [{ payload: { version: 1, sourceSessionId: source.id, ...large }, signal: parent }])
+  assert.match(result.delta, /\/verified\/archive\.json/)
+  assert.deepEqual(w.writes, [{
+    payload: { version: 1, sourceSessionId: source.id, lineage: ['anc-1'], summary: large.summary, delta: large.delta },
+    signal: parent,
+  }])
 })
 
-for (const delta of ['', 'small delta', 'd'.repeat(24000)]) test(`large summary retains only last 12000; delta length ${delta.length} needs no truncation`, async () => {
-  const input = { summary: 'OLD HEAD' + 's'.repeat(16001), delta }, w = writer()
+test('tool-trimmed small payload archives rawDelta losslessly in both model-free and attemptSummary modes', async () => {
+  const rawLog = 'RAW_TOOL_LOG_'.repeat(1000)
+  const trimmedCaptured = {
+    summary: 'checkpoint',
+    delta: '### tool (c1)\n[{"type":"text","text":"trimmed"}]',
+    rawDelta: `### tool (c1)\n[{"type":"text","text":${JSON.stringify(rawLog)}}]`,
+    entries: ['### tool (c1)\n[{"type":"text","text":"trimmed"}]'],
+    toolTrimmed: true,
+  }
+  // Model-free path archives rawDelta and marks reason
+  const w1 = writer()
+  const r1 = await recoverableCheckpoint({}, source, signal(), trimmedCaptured, w1)
+  assert.equal(r1.degraded, true)
+  assert.equal(r1.reason, 'oversized tool output archived model-free')
+  assert.equal(w1.writes[0].payload.delta, trimmedCaptured.rawDelta)
+
+  // Summarized path ALSO archives rawDelta and appends archive pointer note
+  const w2 = writer()
+  const r2 = await recoverableCheckpoint({}, source, signal(), trimmedCaptured, {
+    ...w2,
+    attemptSummary: true,
+    reduce: async () => ({ summary: 'condensed', delta: '### user\nrecent' }),
+  })
+  assert.equal(r2.degraded, false)
+  assert.equal(r2.archive, '/verified/archive.json')
+  assert.match(r2.delta, /### user\nrecent/)
+  assert.match(r2.delta, /Oversized tool outputs were middle-trimmed inline.*\/verified\/archive\.json/)
+  assert.equal(w2.writes[0].payload.delta, trimmedCaptured.rawDelta)
+
+  // Empty delta from reducer with toolTrimmed still gets note cleanly
+  const w3 = writer()
+  const r3 = await recoverableCheckpoint({}, source, signal(), trimmedCaptured, {
+    ...w3,
+    attemptSummary: true,
+    reduce: async () => ({ summary: 'condensed', delta: '' }),
+  })
+  assert.match(r3.delta, /^\[Oversized tool outputs/)
+})
+
+for (const delta of ['', 'small delta', 'd'.repeat(24000)]) test(`large summary retains surrogate-safe last 12000; delta length ${delta.length} preserved`, async () => {
+  const input = { summary: 'OLD HEAD🚀' + 's'.repeat(16001), delta }, w = writer()
   const r = await recoverableCheckpoint({}, source, signal(), input, w)
   assert.equal(r.degraded, true)
   assert.ok(r.summary.endsWith(input.summary.slice(-12000)))
   assert.doesNotMatch(r.summary, /OLD HEAD/)
   assert.match(r.summary, /Prior summary TRUNCATED/)
-  assert.match(r.summary, /omitted UTF-16 range \[0, 4009\)/)
   assert.match(r.summary, /Full captured summary and delta archive/)
-  assert.match(r.delta, new RegExp(`omitted UTF-16 range \\[0, 0\\); retained \\[0, ${delta.length}\\)`))
   assert.equal(w.writes[0].payload.summary, input.summary)
-  assert.ok(r.delta.endsWith(delta))
+  if (delta) assert.ok(r.delta.endsWith(delta))
 })
 
-test('explicit attemptSummary delegates unchanged arguments and exposes successful checkpoint', async () => {
+test('explicit attemptSummary delegates arguments (and optional config) and exposes successful checkpoint', async () => {
   const ctx = {}, parent = signal(), w = writer()
-  const result = await recoverableCheckpoint(ctx, source, parent, large, { ...w, attemptSummary: true,
-    reduce: async (...args) => { assert.deepEqual(args, [ctx, source, parent, large]); return { summary: 'NEW', delta: '' } },
+  const result = await recoverableCheckpoint(ctx, source, parent, large, {
+    ...w,
+    attemptSummary: true,
+    reduce: async (...args) => {
+      assert.deepEqual(args, [ctx, source, parent, { summary: large.summary, delta: large.delta, entries: large.entries }])
+      return { summary: 'NEW', delta: 'RECENT' }
+    },
   })
-  assert.deepEqual(result, { summary: 'NEW', delta: '', degraded: false })
+  assert.deepEqual(result, { summary: 'NEW', delta: 'RECENT', degraded: false })
   assert.deepEqual(w.writes, [])
+
+  let receivedCfg
+  await recoverableCheckpoint(ctx, source, parent, large, {
+    ...w,
+    attemptSummary: true,
+    config: { summaryMaxTokens: 8192 },
+    reduce: async (_c, _s, _p, _in, opts) => {
+      receivedCfg = opts.config
+      return { summary: 'NEW', delta: '' }
+    },
+  })
+  assert.equal(receivedCfg.summaryMaxTokens, 8192)
 })
 
 for (const error of [new Error('timeout'), new DOMException('deadline', 'TimeoutError'), new Error('max-tokens'), new Error('missing finish'), new Error('network'), new DOMException('adapter canceled', 'AbortError'), 'plain failure', null, undefined]) test(`non-user reducer failure ${String(error)} degrades safely`, async () => {
@@ -102,7 +159,7 @@ test('small reducer failure also recovers without misrepresenting the old summar
   const r = await recoverableCheckpoint({}, source, signal(), small, { ...w, reduce: fail(new Error('failed')) })
   assert.equal(r.summary, small.summary)
   assert.equal(r.degraded, true)
-  assert.match(r.delta, /retained \[0, 8\)/)
+  assert.match(r.delta, /8 of 8 UTF-16 units/)
 })
 
 for (const result of [undefined, {}, { summary: 2, delta: '' }, { summary: '', delta: null }]) test(`invalid reducer result ${JSON.stringify(result)} must archive not report success`, async () => {
@@ -113,11 +170,11 @@ for (const result of [undefined, {}, { summary: 2, delta: '' }, { summary: '', d
 })
 
 test('reducer mutations cannot alter the complete archived capture', async () => {
-  const w = writer(), input = { ...large }
+  const w = writer(), input = { summary: large.summary, delta: large.delta }
   await recoverableCheckpoint({}, source, signal(), input, { ...w, attemptSummary: true, reduce: async (_c, _s, _a, value) => {
     value.summary = 'modified'; input.delta = 'changed externally'; throw new Error('failed')
   } })
-  assert.deepEqual(w.writes[0].payload, { version: 1, sourceSessionId: source.id, ...large })
+  assert.deepEqual(w.writes[0].payload, { version: 1, sourceSessionId: source.id, summary: large.summary, delta: large.delta })
 })
 
 for (const input of [undefined, {}, { summary: null, delta: '' }, { summary: '', delta: 1 }]) test(`invalid captured ${JSON.stringify(input)} fails before any recovery`, async () => {
@@ -156,8 +213,12 @@ test('archive storage errors propagate instead of successful degraded content', 
 for (const home of [null, '', '   ', 'relative']) test(`default archive home validation: ${String(home)}`, async () => {
   const previous = process.env.DSH_HOME
   delete process.env.DSH_HOME
-  try { await assert.rejects(defaultWriteArchive(small, signal(), { home }), /absolute DSH_HOME/) }
-  finally { if (previous !== undefined) process.env.DSH_HOME = previous }
+  try {
+    assert.throws(() => resolveDshHome(home), /absolute DSH_HOME/)
+    await assert.rejects(defaultWriteArchive(small, signal(), { home }), /absolute DSH_HOME/)
+  } finally {
+    if (previous !== undefined) process.env.DSH_HOME = previous
+  }
 })
 
 test('archive reads before writing, verifies result and creates private deterministic path', async () => {
@@ -239,7 +300,6 @@ test('real filesystem archive is idempotent, readable, exact and cleaned in fina
     assert.deepEqual(JSON.parse(await fs.readFile(result.archive, 'utf8')), { version: 1, sourceSessionId: source.id, ...input })
     assert.deepEqual(await fs.readdir(join(root, 'plugin-data', 'session-handoff')), [result.archive.split('/').at(-1)])
     assert.equal((before.mode & 0o777), 0o600)
-    // Real read corruption and a real mkdir/write-path failure both fail closed.
     await fs.writeFile(result.archive, 'corrupt')
     await assert.rejects(recoverableCheckpoint({}, source, signal(), input), /verification failed/)
     const blocked = join(root, 'not-a-directory'); await fs.writeFile(blocked, 'file')

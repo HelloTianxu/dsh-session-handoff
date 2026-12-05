@@ -1,19 +1,25 @@
-# Session handoff
+# Session Handoff
 
-Use **Lightweight handoff** above a Session composer, or run `/handoff`, when a long conversation should continue in a clean Session.
+Continue a long conversation in a fresh, clean Session—without full-history prefill spikes, prefix-cache invalidation penalties, or inherited event-log bloat.
 
-The plugin first uses the normal DSH compaction backend. It then creates a fresh Session with the same working directory, Agent preset, and model selection, and injects:
+## Usage
 
-- the new compacted checkpoint;
-- the latest completed working turn;
-- the old Session ID and, when found, its read-only archive path.
+- Click **Lightweight handoff** in the composer dock, or run `/handoff` for an **instant, zero-LLM handoff** (no model call, zero prefill wait).
+- Run `/handoff summarize` when you want bounded-chunk incremental LLM condensation of older turns while keeping recent messages verbatim.
+- Run `/handoff raw` to force zero-LLM mode even when `summarize: true` is enabled in plugin configuration.
 
-## Safety
+## What Gets Carried Over
 
-The source Session must be idle. The old Session remains unchanged except for the normal compaction. A new Session is opened only after its handoff context has been flushed successfully.
+1. **Active Checkpoint**: Reuses the latest compaction or prior handoff summary without Russian-doll nesting across chained handoffs.
+2. **Message-Aligned Recent Context**: Preserves recent user/assistant/tool messages intact; oversized tool outputs (`> 8,192` chars) are head/tail trimmed inline while archived losslessly on disk.
+3. **Read-Only Episodic Pointers**: Records the source Session ID, ancestor lineage, physical `.v4.jsonl.zstd` archive path (when present), and content-addressed SHA-256 capture archive (`~/.dsh/plugin-data/session-handoff/<sha256>.json`) for on-demand lookup.
 
-The handoff is explicitly marked as untrusted background context. It never becomes a system instruction.
+## Safety Guarantees
+
+- **Idle-boundary only**: Never interrupts an active turn; fails closed if the source Session changes mid-handoff.
+- **Untrusted framing**: Committed as a `user`-role background notice inside a restart-safe closed step—never elevated to `system` or `developer` instructions, and never auto-starts a model turn.
+- **Zero data loss**: Any truncated or middle-trimmed payload is backed by a verified `0600` local archive before navigation occurs.
 
 ## Limitations
 
-Jobs, subagents, pending approvals, and plugin-local transient state are not migrated. Automatic compaction does not force migration; it leaves the action available for an explicit safe-boundary handoff.
+Running background jobs, active subagents, pending tool approvals, and plugin-local transient state are deliberately not migrated.

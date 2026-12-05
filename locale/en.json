@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Session handoff",
-    "description": "Compresses a long conversation and continues it in a clean Session with a checkpoint, recent work, and a read-only source reference.",
+    "title": "Session Handoff",
+    "description": "Continue long conversations in a clean, zero-bloat Session with bounded context, verbatim recent turns, and lossless local archive pointers.",
     "detail": "docs/DETAIL.md"
   }
 }

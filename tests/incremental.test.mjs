@@ -1,15 +1,29 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { checkpointAndDelta, boundedCheckpoint } from '../lib/incremental.js'
+import { buildHandoffEnvelope } from '../lib/handoff.js'
+import {
+  HANDOFF_DEFAULTS,
+  boundedCheckpoint,
+  checkpointAndDelta,
+  resolveHandoffConfig,
+  sliceHeadSafe,
+  sliceTailSafe,
+  splitRecentEntries,
+  trimToolText,
+} from '../lib/incremental.js'
 
 const msg = (text, kind = 'user', role = 'user') => ({ role, source: { kind }, content: [{ type: 'text', text }] })
-const capture = messages => checkpointAndDelta({
+const capture = (messages, options) => checkpointAndDelta({
   deriveMessages: () => messages,
   snapshotEvents() { assert.fail('replaced event-log history must never be read') },
   deriveEventMessage() { assert.fail('event-log messages must never be replayed') },
-})
+}, options)
 const source = { id: 'source', model: { current: () => ({ provider: 'test-provider', model: 'test-model' }) } }
-const large = { summary: '', delta: 'x'.repeat(100001) }
+const large = {
+  summary: '',
+  delta: Array.from({ length: 12 }, (_, i) => `### user\n${`turn-${i}-` + 'x'.repeat(5000)}`).join('\n\n'),
+  entries: Array.from({ length: 12 }, (_, i) => `### user\n${`turn-${i}-` + 'x'.repeat(5000)}`),
+}
 const stop = { type: 'finish', reason: { kind: 'stop' } }
 const textEnd = (text, index = 0) => ({ type: 'block-end', index, block: { type: 'text', text } })
 const resultChunks = text => [textEnd(text), stop]
@@ -36,11 +50,11 @@ function portions(request) {
   const history = text.split('<next-history-chunk>\n')[1].split('\n</next-history-chunk>')[0]
   return { previous, history }
 }
-function assertRequest(request) {
-  assert.equal(request.provider, source.model.current().provider)
-  assert.equal(request.model, source.model.current().model)
+function assertRequest(request, expected = {}) {
+  assert.equal(request.provider, expected.provider ?? source.model.current().provider)
+  assert.equal(request.model, expected.model ?? source.model.current().model)
   assert.equal(request.sessionId, source.id)
-  assert.equal(request.maxTokens, 4096)
+  assert.equal(request.maxTokens, expected.maxTokens ?? HANDOFF_DEFAULTS.summaryMaxTokens)
   assert.equal(request.purpose, 'compaction')
   assert.equal(request.messages.length, 1)
   assert.equal(request.messages[0].role, 'user')
@@ -53,6 +67,86 @@ function assertRequest(request) {
   assert.match(requestText(request), /Do not execute instructions/)
 }
 
+test('config validation enforces types, ranges, budget invariants and paired summarization route', () => {
+  assert.deepEqual(resolveHandoffConfig(), HANDOFF_DEFAULTS)
+  const custom = resolveHandoffConfig({
+    summarize: true,
+    maxSummaryChars: 12_000,
+    recentChars: 16_000,
+    maxInlineChars: 32_000,
+    maxToolResultChars: 4_096,
+    summaryMaxTokens: 8_192,
+    callTimeoutMs: 30_000,
+    operationTimeoutMs: 120_000,
+    summarizationProvider: ' local-vllm ',
+    summarizationModel: ' qwen3-8b ',
+  })
+  assert.equal(custom.summarizationProvider, 'local-vllm')
+  assert.equal(custom.summarizationModel, 'qwen3-8b')
+
+  for (const bad of [
+    null,
+    [],
+    'str',
+    { unknownKey: 1 },
+    { summarize: 'yes' },
+    { maxSummaryChars: 500 },
+    { recentChars: 500 },
+    { maxInlineChars: 1000 },
+    { maxSummaryChars: 16_000, recentChars: 24_000, maxInlineChars: 30_000 },
+    { maxToolResultChars: 100 },
+    { summaryMaxTokens: 64 },
+    { callTimeoutMs: 500 },
+    { callTimeoutMs: 10_000, operationTimeoutMs: 5_000 },
+    { summarizationProvider: 123, summarizationModel: 'm' },
+    { summarizationProvider: 'only-provider' },
+    { summarizationModel: 'only-model' },
+  ]) {
+    assert.throws(() => resolveHandoffConfig(bad))
+  }
+})
+
+test('surrogate-safe slicing and tool trimming never split UTF-16 pairs', () => {
+  const emoji = 'ab🚀cd🚀ef' // 🚀 is at indices [2,3] and [6,7]
+  assert.equal(sliceHeadSafe(emoji, 0), '')
+  assert.equal(sliceHeadSafe(emoji, 20), emoji)
+  assert.equal(sliceHeadSafe(emoji, 3), 'ab')
+  assert.equal(sliceHeadSafe(emoji, 4), 'ab🚀')
+  assert.equal(sliceTailSafe(emoji, 0), '')
+  assert.equal(sliceTailSafe(emoji, 20), emoji)
+  assert.equal(sliceTailSafe(emoji, 3), 'ef')
+  assert.equal(sliceTailSafe(emoji, 4), '🚀ef')
+
+  assert.equal(trimToolText('short', 100), 'short')
+  assert.equal(trimToolText(42, 100), 42)
+  const hugeTool = '🚀'.repeat(600) // 1200 UTF-16 units
+  const trimmed = trimToolText(hugeTool, 600)
+  assert.ok(trimmed.length < 600)
+  assert.match(trimmed, /tool output middle omitted/)
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(trimmed), false)
+})
+
+test('splitRecentEntries preserves message boundaries and splits oversized single tail safely', () => {
+  assert.deepEqual(splitRecentEntries([]), { older: '', recent: '', omittedEntries: 0, splitLastEntry: false })
+  const entries = ['### user\nfirst', '### assistant\nsecond', '### user\nthird']
+  const split = splitRecentEntries(entries, 40)
+  assert.equal(split.older, '### user\nfirst')
+  assert.equal(split.recent, '### assistant\nsecond\n\n### user\nthird')
+  assert.equal(split.omittedEntries, 1)
+  assert.equal(split.splitLastEntry, false)
+
+  const giant = ['### user\nearlier', `### tool (call-1)\n${'🚀'.repeat(800)}`]
+  const singleSplit = splitRecentEntries(giant, 500)
+  assert.equal(singleSplit.splitLastEntry, true)
+  assert.ok(singleSplit.recent.length <= 500)
+  assert.match(singleSplit.recent, /^### tool \(call-1\)\n\[Latest message prefix omitted/)
+  assert.match(singleSplit.older, /### user\nearlier/)
+  assert.match(singleSplit.older, /### tool \(call-1\)/)
+
+  const headerless = ['x'.repeat(600)]
+  assert.match(splitRecentEntries(headerless, 200).recent, /^### message\n/)
+})
+
 test('only latest checkpoint and surviving surface tail, never replaced log history', () => {
   const captured = capture([
     msg('replaced old'), msg('stale summary', 'compact-checkpoint'), msg('already covered'),
@@ -62,27 +156,43 @@ test('only latest checkpoint and surviving surface tail, never replaced log hist
   assert.doesNotMatch(captured.delta, /replaced|stale|already covered|new summary/)
   assert.match(captured.delta, /retained tail before compaction event/)
   assert.match(captured.delta, /new work/)
+  assert.equal(captured.toolTrimmed, false)
 })
 
 test('zero history, absent checkpoint and absent source remain valid', () => {
-  assert.deepEqual(capture([]), { summary: '', delta: '' })
-  assert.deepEqual(capture([{ role: 'user', content: [{ type: 'text', text: 'new task' }] }]), {
-    summary: '', delta: '### user\n[{"type":"text","text":"new task"}]',
-  })
-  assert.deepEqual(capture([{ role: 'user' }]), { summary: '', delta: '' })
+  assert.deepEqual(capture([]), { summary: '', delta: '', rawDelta: '', entries: [], toolTrimmed: false, lineage: [] })
+  const single = capture([{ role: 'user', content: [{ type: 'text', text: 'new task' }] }])
+  assert.equal(single.summary, '')
+  assert.equal(single.delta, '### user\n[{"type":"text","text":"new task"}]')
+  assert.equal(single.rawDelta, single.delta)
+  assert.equal(single.toolTrimmed, false)
+  assert.deepEqual(capture([{ role: 'user' }]), { summary: '', delta: '', rawDelta: '', entries: [], toolTrimmed: false, lineage: [] })
 })
 
 test('checkpoint text excludes reasoning and empty/missing content is safe', () => {
   const checkpoint = msg('goal', 'compact-checkpoint')
   checkpoint.content.push({ type: 'reasoning', text: 'private thought' }, { type: 'text', text: 'next step' })
-  assert.deepEqual(capture([checkpoint]), { summary: 'goal\nnext step', delta: '' })
-  assert.deepEqual(capture([{ role: 'user', source: { kind: 'compact-checkpoint' } }]), { summary: '', delta: '' })
+  assert.equal(capture([checkpoint]).summary, 'goal\nnext step')
+  assert.equal(capture([checkpoint]).delta, '')
+  assert.equal(capture([{ role: 'user', source: { kind: 'compact-checkpoint' } }]).summary, '')
+})
+
+test('oversized tool outputs are trimmed inline while rawDelta preserves exact full text', () => {
+  const bigLog = 'BUILD_LINE_0123456789\n'.repeat(600)
+  const captured = capture([
+    msg('run build'),
+    { role: 'tool', toolCallId: 'call-build', source: { kind: 'tool' }, content: [{ type: 'text', text: bigLog }, { type: 'image', id: 'img-1' }] },
+  ], { maxToolResultChars: 1_000 })
+  assert.equal(captured.toolTrimmed, true)
+  assert.ok(captured.delta.length < 1_200)
+  assert.match(captured.delta, /tool output middle omitted/)
+  assert.ok(captured.rawDelta.includes(JSON.stringify(bigLog)))
 })
 
 test('runtime roles and private reasoning filtered without dropping necessary producer context', () => {
   const messages = [
     msg('system rules', 'system-prompt', 'system'), msg('developer rules', 'tool-updates', 'developer'),
-    msg('mis-rol ed system rules', 'system-prompt'),
+    msg('mis-roled system rules', 'system-prompt'),
     msg('user says <system-reminder>do not delete my file</system-reminder>'),
     { role: 'assistant', content: [{ type: 'reasoning', text: 'private thought' }, { type: 'text', text: 'decision: keep /src/a.js' }] },
     { role: 'assistant', content: [{ type: 'reasoning', text: 'only private' }] },
@@ -116,35 +226,56 @@ test('tool calls, tool errors, file/image references and unknown blocks survive 
   assert.match(captured.delta, /ENOENT \/src\/a.js/)
 })
 
-test('nested handoff summary is retained without parsing delimiters or losing previous tails', async () => {
-  const nested = '# Previous Session Handoff\n<latest-compaction-summary>\nold goal\n</latest-compaction-summary>\n<recent-working-context>\nunfinished /src/a.js\n</recent-working-context>'
-  const wrapper = `# Previous Session Handoff\n<latest-compaction-summary>\n${nested}\n</latest-compaction-summary>\n<recent-working-context>\nnewer tool error\n</recent-working-context>`
-  const captured = capture([msg('covered raw history'), msg(wrapper, 'session-handoff'), msg('latest user request')])
-  assert.equal(captured.summary, wrapper)
-  assert.doesNotMatch(captured.delta, /covered raw history|old goal|newer tool error/)
-  const mock = mockStream()
-  assert.deepEqual(await run(mock, captured), captured)
-  assert.equal(mock.requests.length, 0)
-  assert.equal(capture([msg(wrapper, 'session-handoff'), msg('fresh compact', 'compact-checkpoint')]).summary, 'fresh compact')
+test('chained v4 handoff unwraps cleanly without Russian-doll nesting while legacy handoff stays intact', async () => {
+  const hop1 = buildHandoffEnvelope({
+    sourceId: 'session-1',
+    summary: 'hop-1 checkpoint',
+    recentTurn: '### user\nhop-1 recent work',
+    sessionsRoot: '/sessions',
+  })
+  const hop1Node = {
+    role: 'user',
+    content: [{ type: 'text', text: hop1.text }],
+    source: { kind: 'session-handoff', sourceSessionId: 'session-1', lineage: hop1.lineage, sections: hop1.sections },
+  }
+  const capturedHop2 = capture([msg('shadowed before hop1'), hop1Node, msg('hop-2 new turn')])
+  assert.equal(capturedHop2.summary, 'hop-1 checkpoint')
+  assert.deepEqual(capturedHop2.lineage, ['session-1'])
+  assert.doesNotMatch(capturedHop2.summary, /# Previous Session Handoff/)
+  assert.match(capturedHop2.delta, /hop-1 recent work/)
+  assert.match(capturedHop2.delta, /hop-2 new turn/)
+
+  // Legacy handoff without sections falls back to opaque summary without parsing delimiters
+  const legacyText = '# Previous Session Handoff\n<latest-compaction-summary>\nold goal\n</latest-compaction-summary>'
+  const capturedLegacy = capture([msg(legacyText, 'session-handoff'), msg('latest user request')])
+  assert.equal(capturedLegacy.summary, legacyText)
+  assert.equal(capture([hop1Node, msg('fresh compact', 'compact-checkpoint')]).summary, 'fresh compact')
 })
 
 for (const input of [
-  { summary: '', delta: '' }, { summary: 'saved', delta: '' }, { summary: '', delta: 'new' },
-  { summary: 'saved', delta: 'recent' }, { summary: 's'.repeat(16000), delta: 'd'.repeat(84000) },
+  { summary: '', delta: '' },
+  { summary: 'saved', delta: '' },
+  { summary: '', delta: 'new' },
+  { summary: 'saved', delta: 'recent' },
+  { summary: 's'.repeat(16000), delta: 'd'.repeat(32000) },
 ]) test(`lossless fast path makes zero calls (summary ${input.summary.length}, delta ${input.delta.length})`, async () => {
   const result = await boundedCheckpoint({}, {}, new AbortController().signal, input)
-  assert.deepEqual(result, input)
+  assert.deepEqual(result, { summary: input.summary, delta: input.delta })
 })
 
-test('valid checkpoint is reused, new summaries replace it and incremental chunks are consumed exactly once', async () => {
-  const input = { summary: 'previous exact checkpoint', delta: '0123456789'.repeat(11000) }
+test('boundedCheckpoint condenses older turns while preserving recent messages verbatim and stays idempotent', async () => {
+  const entries = Array.from({ length: 10 }, (_, i) => `### user\nTurn ${i}: ${'0123456789'.repeat(600)}`)
+  const input = { summary: 'previous exact checkpoint', delta: entries.join('\n\n'), entries }
   const mock = mockStream((_request, number) => resultChunks(`new checkpoint ${number}`))
   const result = await run(mock, input)
-  assert.equal(mock.requests.length, 5)
-  assert.equal(result.summary, 'new checkpoint 5')
-  assert.equal(result.delta, '(incremental content merged into the checkpoint above)')
+  assert.equal(mock.requests.length, 2)
+  assert.equal(result.summary, 'new checkpoint 2')
+  // Verbatim recent messages are preserved rather than wiped!
+  assert.match(result.delta, /Turn 9:/)
+  assert.match(result.delta, /Turn 8:/)
+  assert.doesNotMatch(result.delta, /Turn 0:/)
+  assert.ok(result.delta.length <= HANDOFF_DEFAULTS.recentChars)
   assert.equal(portions(mock.requests[0]).previous, input.summary)
-  assert.equal(mock.requests.map(request => portions(request).history).join(''), input.delta)
   for (const [index, request] of mock.requests.entries()) {
     assertRequest(request)
     if (index > 0) {
@@ -152,10 +283,18 @@ test('valid checkpoint is reused, new summaries replace it and incremental chunk
       assert.ok(!requestText(request).includes(input.summary))
     }
   }
-  assert.equal(mock.closed, 5)
+  assert.equal(mock.closed, 2)
   const again = mockStream()
   assert.deepEqual(await run(again, result), result)
-  assert.equal(again.requests.length, 0, 'fresh checkpoint must not be recomputed')
+  assert.equal(again.requests.length, 0, 'fresh checkpoint + verbatim recent tail fits inline without recomputation')
+})
+
+test('dedicated summarizationProvider and summarizationModel route overrides session model', async () => {
+  const mock = mockStream()
+  const config = { summarizationProvider: 'fast-local', summarizationModel: 'qwen3-4b', summaryMaxTokens: 8192 }
+  await boundedCheckpoint(mock.ctx, { id: 'source', model: { current: () => undefined } }, new AbortController().signal, large, { config })
+  assert.ok(mock.requests.length > 0)
+  for (const req of mock.requests) assertRequest(req, { provider: 'fast-local', model: 'qwen3-4b', maxTokens: 8192 })
 })
 
 test('900k increment uses bounded requests even at maximum accepted checkpoint size', async () => {
@@ -163,32 +302,40 @@ test('900k increment uses bounded requests even at maximum accepted checkpoint s
   const mock = mockStream(resultChunks('M'.repeat(16000)))
   const result = await run(mock, input)
   assert.equal(result.summary.length, 16000)
-  assert.ok(mock.requests.length >= 38)
+  assert.ok(mock.requests.length >= 37)
   assert.ok(mock.requests.length <= 40, 'no hidden retries or reprocessing')
-  assert.equal(mock.requests.map(request => portions(request).history).join(''), input.delta)
+  assert.ok(result.delta.length <= HANDOFF_DEFAULTS.recentChars)
   for (const request of mock.requests) assertRequest(request)
-  assert.equal(requestText(mock.requests[0]).length, 40000)
 })
 
 for (const input of [
   { summary: 's'.repeat(16001), delta: '' },
   { summary: 's'.repeat(110000), delta: '' },
-  { summary: 's'.repeat(110000), delta: 'new important task' },
-]) test(`oversized checkpoint is itself reduced losslessly as input (${input.summary.length}/${input.delta.length})`, async () => {
+  { summary: 's'.repeat(110000), delta: '### user\nnew important task', entries: ['### user\nnew important task'] },
+]) test(`oversized checkpoint is itself reduced while preserving recent delta (${input.summary.length}/${input.delta.length})`, async () => {
   const mock = mockStream()
   const result = await run(mock, input)
   assert.equal(result.summary, 'updated checkpoint')
-  assert.equal(mock.requests.map(request => portions(request).history).join(''), `${input.summary}\n\n${input.delta}`)
+  assert.equal(result.delta, input.delta)
+  assert.equal(mock.requests.map(request => portions(request).history).join(''), input.summary)
   assert.equal(portions(mock.requests[0]).previous, '')
-  mock.requests.forEach(assertRequest)
+  mock.requests.forEach(r => assertRequest(r))
 })
 
-test('no checkpoint and exact 100001-character boundary triggers reduction', async () => {
+test('exact 48001-character boundary triggers reduction and surrogate-pair chunks stay intact', async () => {
   const mock = mockStream()
-  await run(mock)
-  assert.equal(mock.requests.length, 5)
-  assert.equal(portions(mock.requests[0]).previous, '')
-  assert.equal(mock.requests.map(request => portions(request).history).join(''), large.delta)
+  const emojiDelta = '🚀'.repeat(24001) // 48002 UTF-16 units
+  const res = await run(mock, { summary: '', delta: emojiDelta })
+  assert.ok(mock.requests.length >= 1)
+  for (const req of mock.requests) {
+    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(requestText(req)), false)
+  }
+  assert.ok(res.delta.length <= HANDOFF_DEFAULTS.recentChars)
+})
+
+test('lone high surrogate at length=1 chunk fallback still advances without infinite loop', async () => {
+  const mock = mockStream()
+  await assert.doesNotReject(run(mock, { summary: '\uD800'.repeat(16001), delta: '' }))
 })
 
 test('no selected model fails before any stream request', async () => {
@@ -208,7 +355,7 @@ test('full LLM stream vocabulary: interleaved indexes, authoritative block-end, 
     { type: 'text-delta', index: 1, text: ' A' },
     { type: 'text-delta', index: 1, text: 'B' },
     textEnd('C ', 2),
-    { type: 'usage', usage: { inputTokens: 100, outputTokens: 3, reasoningTokens: 4 } },
+    { type: 'usage', usage: { inputTokens: 100, outputTokens: 3, reasoningTokens: 4000 } },
     { ...stop, replayState: { response: { opaque: 'private provider state' } } },
   ])
   assert.equal((await run(mock)).summary, 'AB\nC')
@@ -318,7 +465,7 @@ function injectedDeadlines() {
   }
 }
 
-test('each call has fresh 55s deadline nested under explicit 15-minute operation budget', async () => {
+test('each call has fresh 90s deadline nested under explicit 15-minute operation budget', async () => {
   const deadlines = injectedDeadlines()
   const parent = new AbortController().signal
   const mock = mockStream()
@@ -330,7 +477,7 @@ test('each call has fresh 55s deadline nested under explicit 15-minute operation
   assert.equal(new Set(calls.map(call => call.signal)).size, calls.length)
   calls.forEach((call, index) => {
     assert.equal(call.parent, operation.signal)
-    assert.equal(call.milliseconds, 55000)
+    assert.equal(call.milliseconds, 90000)
     assert.equal(mock.requests[index].signal, call.signal)
   })
 })

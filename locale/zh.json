@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "轻量续接 Session",
-    "description": "压缩长对话，并携带检查点、近期工作和旧会话只读引用，在干净的新 Session 中继续。",
+    "description": "告别全量压缩重算与事件日志膨胀：携带检查点、近期完整对话与只读归档指针，在干净的新 Session 中轻量续写。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

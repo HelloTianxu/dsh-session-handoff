@@ -7,6 +7,8 @@ import { dirname, join } from 'node:path'
 import { constants, zstdCompressSync } from 'node:zlib'
 import { pathToFileURL } from 'node:url'
 import { admitHandoff } from '../index.js'
+import { buildHandoffEnvelope } from '../lib/handoff.js'
+import { checkpointAndDelta } from '../lib/incremental.js'
 
 // Installed implementations only; no network, GUI, provider or disk persistence.
 // ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" --test tests/driver-contract.test.mjs
@@ -207,4 +209,32 @@ for (const mode of ['in-history', undefined]) installedTest(`real driver model-f
   assert.equal(update.data.step, 1)
   assertRestorable(target.session)
   await assertStoredLogReopens(t, target.session, target.id)
+})
+
+installedTest('v4 envelope sections and lineage survive stored-log reopen and unwrap across chained handoff', { timeout: 15000 }, async t => {
+  const { ctx, calls } = await fixture(t)
+  const target = await ctx.agentLoop.create('contract-chained', { provider: 'contract-only', model: 'never-network' })
+  const env = buildHandoffEnvelope({
+    sourceId: 'session-hop-1',
+    lineage: ['session-hop-0'],
+    summary: 'Milestone 1 done',
+    recentTurn: '### user\n[{"type":"text","text":"verify restart"}]',
+    sessionsRoot: '/dsh/sessions',
+  })
+  await admitHandoff(target, env, 'session-hop-1')
+  assert.equal(calls.prepare, 0)
+  assertRestorable(target.session)
+  await assertStoredLogReopens(t, target.session, target.id)
+
+  target.followup(createUserMessage({ content: [{ type: 'text', text: 'continue in hop 2' }], source: { kind: 'user' } }))
+  await target.whenIdle()
+  assertRestorable(target.session)
+  await assertStoredLogReopens(t, target.session, target.id)
+
+  const capturedNext = checkpointAndDelta(target.session)
+  assert.equal(capturedNext.summary, 'Milestone 1 done')
+  assert.deepEqual(capturedNext.lineage, ['session-hop-0', 'session-hop-1'])
+  assert.match(capturedNext.delta, /verify restart/)
+  assert.match(capturedNext.delta, /continue in hop 2/)
+  assert.doesNotMatch(capturedNext.summary, /# Previous Session Handoff/)
 })
